@@ -15,7 +15,7 @@ setup(
         CppExtension(
             "vpsample._C",
             sources=["src/vpsample/module.cpp"],
-            extra_compile_args=["-O3", *openmp_flags],
+            extra_compile_args=["-O3", "-std=c++20", *openmp_flags],
             extra_link_args=openmp_flags,
         )
     ],

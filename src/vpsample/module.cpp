@@ -9,8 +9,8 @@ TORCH_LIBRARY(vpsample, m) {
 }
 
 TORCH_LIBRARY_IMPL(vpsample, CPU, m) {
-    m.impl("voxel_subsample", &random_voxel_subsample::voxel_subsample);
-    m.impl("voxel_subsample_deterministic", &deterministic_voxel_subsample::voxel_subsample);
+    m.impl("voxel_subsample", &vpsample::random::voxel_subsample);
+    m.impl("voxel_subsample_deterministic", &vpsample::deterministic::voxel_subsample);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

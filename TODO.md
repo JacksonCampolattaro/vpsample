@@ -13,9 +13,3 @@ Remove items from here when completed.
 - Use `m.doc()` / `py::arg(...)` in the C++ module so keyword names and help text are available.
 - Hide internal names (`imp`, `src_dir`, `torch`, `Tensor`, `cpp_extension`) behind underscores and `__all__`.
 - Add tests for invalid dtype/shape/device/stride, empty input, `pick >` cell count, `hash_size` edge cases, and `torch.set_default_device`.
-
-## Code organization
-
-- Deduplicate `Cell`/`SlowHash`/key computation across `voxel_subsample.h` and `voxel_subsample_deterministic.h`; the existing heap-corruption regression is a symptom of this duplication.
-- Move implementation out of header-only files so torch headers are not recompiled at import time.
-- Keep the `Cell`-size regression test and add coverage for both samplers sharing the same storage code.
