@@ -15,6 +15,8 @@ dependencies = [
 dev = [
     "pytest>=8.3.4",
     "coverage>=7.6.12",
+    "ninja",
+    "setuptools>=77",
 ]
 
 [tool.pytest.ini_options]
@@ -23,5 +25,20 @@ testpaths = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.11,<0.12"]
-build-backend = "uv_build"
+requires = [
+    "setuptools>=77",
+    "torch>=2.5.1",
+    "ninja",
+]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+vpsample = ["py.typed"]
+
+# Build against the project's torch instead of an isolated, possibly
+# incompatible version; torch extensions require matching C++ ABIs.
+[tool.uv]
+no-build-isolation = true

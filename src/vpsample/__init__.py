@@ -1,16 +1,9 @@
-from pathlib import Path
-
 import torch
 from torch import Tensor
-from torch.utils import cpp_extension
 
-src_dir = Path(__file__).parent
-imp = cpp_extension.load(
-    name='imp',
-    sources=[str(src_dir / 'module.cpp')],
-    extra_cflags=["-O3", "-mavx2", "-funroll-loops"],
-    # extra_cuda_cflags=["-Xptxas", "-v"]  # not necessary for now
-)
+from . import _C
+
+__all__ = ["voxel_subsample"]
 
 
 def voxel_subsample(pos: Tensor, voxel_size: float, hash_size: float = 1.0, pick: int = None) -> Tensor:
@@ -36,6 +29,6 @@ def voxel_subsample(pos: Tensor, voxel_size: float, hash_size: float = 1.0, pick
     size = next_prime(pos.shape[0] * hash_size)  # todo: check this isn't too slow
     table = torch.zeros((size,), dtype=torch.int64)
     if pick is None:
-        return imp.voxel_subsample(pos, voxel_size, table)
+        return _C.voxel_subsample(pos, voxel_size, table)
     else:
-        return imp.voxel_subsample_deterministic(pos, voxel_size, table, pick)
+        return _C.voxel_subsample_deterministic(pos, voxel_size, table, pick)
