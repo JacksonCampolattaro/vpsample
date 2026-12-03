@@ -24,3 +24,11 @@ the extension:
 ```bash
 uv sync --reinstall-package vpsample
 ```
+
+Benchmark:
+```bash
+# Record a baseline once, then compare future runs against the latest baseline.
+# Tune the fail threshold to the noise of your machine.
+uv run pytest benchmarks --benchmark-autosave
+uv run pytest benchmarks --benchmark-compare --benchmark-compare-fail=min:10%
+```
