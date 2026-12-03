@@ -296,3 +296,122 @@ def test_subsampling_speed():
     assert len(samples) > 0
     print(f" ({elapsed_time:.02}s)")
     assert elapsed_time < 1.0
+
+
+def test_operation_is_registered():
+    assert hasattr(torch.ops.vpsample, "voxel_subsample")
+    assert hasattr(torch.ops.vpsample, "voxel_subsample_deterministic")
+
+
+def test_subsampling_generator_is_reproducible():
+    torch.manual_seed(0)
+    pos = torch.rand(100_000, 3)
+
+    first = voxel_subsample(pos, 1 / 16, generator=torch.Generator().manual_seed(123))
+    second = voxel_subsample(pos, 1 / 16, generator=torch.Generator().manual_seed(123))
+    other = voxel_subsample(pos, 1 / 16, generator=torch.Generator().manual_seed(456))
+
+    assert torch.equal(first, second)
+    assert not torch.equal(first, other)
+
+
+def test_subsampling_generator_is_used_for_pick_weights():
+    torch.manual_seed(0)
+    pos = torch.rand(1_000, 3)
+
+    first = voxel_subsample(pos, 1 / 16, pick=10, generator=torch.Generator().manual_seed(123))
+    second = voxel_subsample(pos, 1 / 16, pick=10, generator=torch.Generator().manual_seed(123))
+    other = voxel_subsample(pos, 1 / 16, pick=10, generator=torch.Generator().manual_seed(456))
+
+    assert torch.equal(first, second)
+    assert not torch.equal(first, other)
+
+
+def test_subsampling_generator_avoids_global_rng():
+    torch.manual_seed(0)
+    pos = torch.rand(100_000, 3)
+
+    state = torch.random.get_rng_state()
+    voxel_subsample(pos, 1 / 16, generator=torch.Generator().manual_seed(123))
+    assert torch.equal(state, torch.random.get_rng_state())
+
+
+def test_subsampling_pick_zero_avoids_global_rng():
+    torch.manual_seed(0)
+    pos = torch.rand(5_000, 3)
+
+    state = torch.random.get_rng_state()
+    voxel_subsample(pos, 1 / 16, pick=0)
+    assert torch.equal(state, torch.random.get_rng_state())
+
+
+def test_subsampling_does_not_support_autograd():
+    pos = torch.rand(100, 3, requires_grad=True)
+
+    samples = voxel_subsample(pos, 1 / 16)
+
+    assert samples.dtype == torch.int64
+    assert not samples.requires_grad
+    with pytest.raises(RuntimeError):
+        samples.sum().backward()
+
+
+def test_subsampling_parallel_matches_serial_for_pick_zero():
+    torch.manual_seed(0)
+    pos = torch.rand(200_000, 3)
+    previous_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        serial = voxel_subsample(pos, 1 / 16, pick=0)
+        torch.set_num_threads(4)
+        parallel = voxel_subsample(pos, 1 / 16, pick=0)
+    finally:
+        torch.set_num_threads(previous_threads)
+
+    assert torch.equal(serial, parallel)
+
+
+def test_subsampling_fake_tensor():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    with FakeTensorMode(shape_env=ShapeEnv()):
+        pos = torch.empty(100, 3, dtype=torch.float32)
+        samples = voxel_subsample(pos, 1.0)
+
+    assert samples.dtype == torch.int64
+    assert samples.ndim == 1
+
+
+def test_subsampling_torch_compile():
+    torch._dynamo.config.capture_dynamic_output_shape_ops = True
+    try:
+        compiled = torch.compile(lambda pos: voxel_subsample(pos, 1 / 16, pick=0))
+        torch.manual_seed(0)
+        pos = torch.rand(20_000, 3)
+
+        assert torch.equal(compiled(pos), voxel_subsample(pos, 1 / 16, pick=0))
+    finally:
+        torch._dynamo.config.capture_dynamic_output_shape_ops = False
+        torch._dynamo.reset()
+
+
+class _VoxelSubsampleModule(torch.nn.Module):
+    def forward(self, pos):
+        return voxel_subsample(pos, 1 / 16, pick=0)
+
+
+def test_subsampling_torch_export_dynamic_shapes():
+    torch._dynamo.config.capture_dynamic_output_shape_ops = True
+    try:
+        torch.manual_seed(0)
+        pos = torch.rand(10_000, 3)
+        exported = torch.export.export(
+            _VoxelSubsampleModule(),
+            (pos,),
+            dynamic_shapes=({0: torch.export.Dim("n", min=1)},),
+        )
+
+        assert torch.equal(exported.module()(pos), voxel_subsample(pos, 1 / 16, pick=0))
+    finally:
+        torch._dynamo.config.capture_dynamic_output_shape_ops = False

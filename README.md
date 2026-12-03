@@ -11,6 +11,22 @@ When installing from a git checkout, pass `--no-build-isolation` so the build
 sees your installed torch; this repository sets `no-build-isolation` for uv,
 so `uv sync` already does this.
 
+## PyTorch integration
+
+The kernels are registered as `torch.ops.vpsample.voxel_subsample` and
+`torch.ops.vpsample.voxel_subsample_deterministic`. The public wrapper also
+accepts an optional `generator=` for reproducible random selection; `pick=0`
+does not consume the generator or the global RNG.
+
+The result is an `int64` tensor of indices, so the operation is not
+differentiable. A fake implementation is registered for `torch.compile` and
+`torch.export`; because the output length is data-dependent, enable
+`torch._dynamo.config.capture_dynamic_output_shape_ops` when compiling.
+
+On Linux the extension is built with OpenMP, and large point clouds are
+processed with `at::parallel_for`. The `pick > 0` deterministic path remains
+serial because it selects points by their global per-voxel order.
+
 ## Development
 
 ```bash
