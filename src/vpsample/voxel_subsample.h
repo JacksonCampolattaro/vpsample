@@ -1,7 +1,10 @@
 #pragma once
 #include <torch/extension.h>
-#include <random>
+#include <algorithm>
+#include <cmath>
 #include <limits>
+#include <random>
+#include <vector>
 
 namespace random_voxel_subsample {
     struct Cell {
@@ -12,16 +15,18 @@ namespace random_voxel_subsample {
     };
 
     struct SlowHash {
-        Cell** table;
-        Cell* storage;
+        std::vector<Cell*>& table;
+        std::vector<Cell>& storage;
         uint64_t size;
         uint64_t multiplier;
         uint64_t count;
         uint64_t capacity;
 
-        SlowHash(Cell** table, Cell* storage, const uint64_t size, const uint64_t capacity)
-            : table(table), storage(storage), size(size), multiplier(~0ull / size + 1), count(0),
-              capacity(capacity) {}
+        SlowHash(std::vector<Cell*>& table, std::vector<Cell>& storage, const uint64_t capacity)
+            : table(table), storage(storage), size(table.size()), multiplier(~0ull / size + 1), count(0),
+              capacity(capacity) {
+            TORCH_CHECK(size > 0, "voxel subsample hash table must not be empty");
+        }
 
         void insert(const uint64_t key, const uint32_t idx, const uint32_t weight) {
             const uint64_t slow_idx = __uint128_t(key * multiplier) * size >> 64;
@@ -31,7 +36,7 @@ namespace random_voxel_subsample {
                 return;
             if (*cell == nullptr) {
                 TORCH_CHECK(count < capacity, "voxel subsample storage exhausted");
-                *cell = storage + count;
+                *cell = &storage[count];
                 ++count;
                 (*cell)->next = nullptr;
             }
@@ -41,8 +46,8 @@ namespace random_voxel_subsample {
         }
 
         torch::Tensor finalize() {
-            auto indices = torch::empty(count, torch::kInt64);
-            uint64_t* pindices = (uint64_t*)indices.data_ptr();
+            auto indices = torch::empty(static_cast<int64_t>(count), torch::kInt64);
+            int64_t* pindices = indices.data_ptr<int64_t>();
             for (uint64_t i = 0; i < count; ++i)
                 pindices[i] = storage[i].idx;
             return indices;
@@ -93,25 +98,31 @@ namespace random_voxel_subsample {
         }
     };
 
+    /// Returns one point index per occupied voxel, in slow-hash insertion order
+    /// (implementation-defined, not input order).
     torch::Tensor voxel_subsample(
         const torch::Tensor& pos,
         const float voxel_size,
-        torch::Tensor& hash_table
+        const double hash_size
     ) {
         TORCH_CHECK(pos.is_cpu(), "voxel_subsample expects a CPU tensor");
+        TORCH_CHECK(pos.scalar_type() == torch::kFloat32, "voxel_subsample expects float32 positions");
+        TORCH_CHECK(pos.dim() == 2 && pos.size(1) == 3, "voxel_subsample expects an N x 3 tensor");
+        TORCH_CHECK(pos.is_contiguous(), "voxel_subsample expects a contiguous tensor");
+        TORCH_CHECK(voxel_size > 0 && std::isfinite(voxel_size), "voxel_size must be positive and finite");
+        TORCH_CHECK(hash_size > 0 && std::isfinite(hash_size), "hash_size must be positive and finite");
+        TORCH_CHECK(pos.size(0) <= std::numeric_limits<uint32_t>::max(),
+                    "voxel_subsample supports at most 2^32 - 1 points");
         const double grid_size = 1 / (double)voxel_size;
-        const uint64_t slow_hash_size = hash_table.size(0);
+        const uint64_t pc_size = pos.size(0);
+        // Keep the table non-empty for empty inputs; hash_size is a multiplier for the point count.
+        const uint64_t slow_hash_size = std::max<uint64_t>(1, std::ceil(pc_size * hash_size));
         constexpr uint64_t fast_hash_size = 2048;
         // Each cell holds at least one point, so the point count bounds the number of cells.
-        auto hash_storage = torch::empty(
-            {(pos.size(0) * static_cast<int64_t>(sizeof(Cell)) + 7) / 8}, torch::kInt64);
-        SlowHash slow_hash(
-            (Cell**)hash_table.data_ptr(),
-            (Cell*)hash_storage.data_ptr(),
-            slow_hash_size,
-            pos.size(0));
+        std::vector<Cell*> table(slow_hash_size, nullptr);
+        std::vector<Cell> storage(pc_size);
+        SlowHash slow_hash(table, storage, pc_size);
         FastHash<fast_hash_size> fast_hash(slow_hash);
-        const uint64_t pc_size = pos.size(0);
         const float* pc = (const float*)pos.data_ptr();
         const uint64_t x_step = ((1ull << 42) / slow_hash_size * slow_hash_size + uint64_t(slow_hash_size * 0.292135)) /
             fast_hash_size * fast_hash_size + 1913;
