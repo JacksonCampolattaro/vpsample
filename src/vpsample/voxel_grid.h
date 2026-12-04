@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <limits>
 #include <new>
-#include <random>
 #include <utility>
 #include <vector>
 
@@ -87,6 +86,23 @@ struct DeterministicColumns {
     [[nodiscard]] Ref operator[](size_t i) noexcept {
         return {key[i], idx[i], weight[i], running_weight[i], count[i]};
     }
+};
+
+/// Small, fast PRNG for per-cell weights. Cheaper than std::mt19937 and its
+/// large seeded state; only the statistical quality of the weights matters.
+class SplitMix64 {
+public:
+    explicit SplitMix64(uint32_t seed) noexcept : state_(seed) {}
+
+    [[nodiscard]] uint32_t operator()() noexcept {
+        uint64_t z = (state_ += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return static_cast<uint32_t>(z ^ (z >> 31));
+    }
+
+private:
+    uint64_t state_;
 };
 
 /// High 64 bits of a 64x64-bit product.
@@ -222,7 +238,7 @@ private:
     }
 
     std::array<Entry, N> entries_{};
-    std::mt19937 rng_;
+    SplitMix64 rng_;
 };
 
 class RandomSampler {
@@ -280,7 +296,7 @@ public:
 private:
     HashTable<DeterministicColumns> table_;
     uint32_t pick_;
-    std::mt19937 rng_;
+    SplitMix64 rng_;
 };
 
 struct GridGeometry {
