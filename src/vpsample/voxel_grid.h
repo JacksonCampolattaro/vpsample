@@ -5,13 +5,44 @@
 #include <array>
 #include <cmath>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <random>
 #include <utility>
 #include <vector>
 
 namespace vpsample::detail {
+
+inline constexpr size_t cache_line_size = 64;
+
+/// Allocates column storage aligned to a cache line so long sequential writes
+/// never split a cache line at the start of the array.
+template <typename T>
+struct AlignedAllocator {
+    using value_type = T;
+
+    AlignedAllocator() noexcept = default;
+    template <typename U>
+    AlignedAllocator(const AlignedAllocator<U>&) noexcept {}
+
+    [[nodiscard]] T* allocate(std::size_t n) {
+        return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{cache_line_size}));
+    }
+
+    void deallocate(T* p, std::size_t) noexcept {
+        ::operator delete(p, std::align_val_t{cache_line_size});
+    }
+
+    template <typename U>
+    struct rebind {
+        using other = AlignedAllocator<U>;
+    };
+};
+
+template <typename T>
+using AlignedVector = std::vector<T, AlignedAllocator<T>>;
 
 inline constexpr size_t fast_hash_size = 2048;
 inline constexpr uint32_t weight_multiplier = 31;
@@ -20,9 +51,9 @@ inline constexpr uint32_t max_weight = std::numeric_limits<uint32_t>::max();
 inline constexpr uint64_t empty_key = std::numeric_limits<uint64_t>::max();
 
 struct RandomColumns {
-    std::vector<uint64_t> key;
-    std::vector<uint32_t> idx;
-    std::vector<uint32_t> weight;
+    AlignedVector<uint64_t> key;
+    AlignedVector<uint32_t> idx;
+    AlignedVector<uint32_t> weight;
 
     struct Ref {
         uint64_t& key;
@@ -36,11 +67,11 @@ struct RandomColumns {
 };
 
 struct DeterministicColumns {
-    std::vector<uint64_t> key;
-    std::vector<uint32_t> idx;
-    std::vector<uint32_t> weight;
-    std::vector<uint32_t> running_weight;
-    std::vector<uint32_t> count;
+    AlignedVector<uint64_t> key;
+    AlignedVector<uint32_t> idx;
+    AlignedVector<uint32_t> weight;
+    AlignedVector<uint32_t> running_weight;
+    AlignedVector<uint32_t> count;
 
     struct Ref {
         uint64_t& key;
@@ -81,7 +112,7 @@ public:
 
     HashTable(size_t bucket_count, size_t capacity)
         : buckets_(bucket_count, 0), next_(capacity), columns_(capacity),
-          multiplier_(compute_multiplier(bucket_count)) {
+          multiplier_(compute_multiplier(bucket_count)), bucket_count_(bucket_count) {
         TORCH_CHECK(bucket_count > 0, "voxel subsample hash table must not be empty");
     }
 
@@ -100,7 +131,7 @@ public:
             link = &next_[slot];
         }
 
-        TORCH_CHECK(size_ < next_.size(), "voxel subsample storage exhausted");
+        TORCH_INTERNAL_ASSERT_DEBUG_ONLY(size_ < next_.size());
         const auto slot = static_cast<uint32_t>(size_++);
         columns_.key[slot] = key;
         next_[slot] = 0;
@@ -124,17 +155,18 @@ private:
     [[nodiscard]] uint64_t bucket_for(uint64_t key) const noexcept {
         // The wrapping 64-bit product is intentional: it matches the original
         // multi-level hash and must remain stable across bucket counts.
-        return multiply_high(key * multiplier_, buckets_.size());
+        return multiply_high(key * multiplier_, bucket_count_);
     }
 
     [[nodiscard]] static uint64_t compute_multiplier(size_t bucket_count) noexcept {
         return bucket_count > 1 ? std::numeric_limits<uint64_t>::max() / bucket_count + 1 : 0;
     }
 
-    std::vector<uint32_t> buckets_;
-    std::vector<uint32_t> next_;
+    AlignedVector<uint32_t> buckets_;
+    AlignedVector<uint32_t> next_;
     Columns columns_;
     uint64_t multiplier_;
+    uint64_t bucket_count_;
     size_t size_ = 0;
 };
 
