@@ -51,7 +51,7 @@ def cloud(request):
     return build(n, voxel_size), voxel_size, hash_size
 
 
-@pytest.mark.parametrize("pick", [None, 0], ids=["random", "deterministic"])
+@pytest.mark.parametrize("pick", [None, 0, 3], ids=["random", "deterministic", "pick3"])
 def test_subsample(benchmark, cloud, pick):
     pos, voxel_size, hash_size = cloud
 

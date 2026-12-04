@@ -9,11 +9,21 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <tuple>
 #include <utility>
 
 namespace vpsample::detail {
 
 inline constexpr size_t cache_line_size = 64;
+
+/// Columns are tiled by slot blocks. Every field of a cell lives in the same
+/// block, so a lookup touches a few adjacent cache lines instead of one line per
+/// field scattered across the whole table.
+inline constexpr size_t column_block_size = 16;
+
+[[nodiscard]] inline size_t block_count(size_t capacity) noexcept {
+    return (capacity + column_block_size - 1) / column_block_size;
+}
 
 /// Cache-line aligned array. Storage is intentionally left uninitialized: every
 /// element is written before it is read, so zero-filling large columns only
@@ -62,60 +72,75 @@ inline constexpr uint32_t weight_increment = 1857864947;
 inline constexpr uint32_t max_weight = std::numeric_limits<uint32_t>::max();
 inline constexpr uint64_t empty_key = std::numeric_limits<uint64_t>::max();
 
-struct RandomColumns {
-    AlignedVector<uint64_t> key;
-    AlignedVector<uint32_t> idx;
-    AlignedVector<uint32_t> weight;
-
-    struct Ref {
-        uint64_t& key;
-        uint32_t& idx;
-        uint32_t& weight;
+/// Blocked struct-of-arrays storage. `Fields` are the column types, in the order
+/// exposed by `Ref`; the first two are the key and point index.
+template <typename CellRef, size_t Padding, typename... Fields>
+class BlockedColumns {
+    struct Block {
+        std::tuple<std::array<Fields, column_block_size>...> fields;
+        // Break the power-of-two block stride so consecutive blocks do not all
+        // map to the same cache sets.
+        [[no_unique_address]] std::array<char, Padding> padding;
     };
 
-    explicit RandomColumns(size_t capacity) : key(capacity), idx(capacity), weight(capacity) {}
+public:
+    using Ref = CellRef;
 
-    [[nodiscard]] Ref operator[](size_t i) noexcept { return {key[i], idx[i], weight[i]}; }
-};
+    explicit BlockedColumns(size_t capacity) : blocks_(block_count(capacity)) {}
 
-struct DeterministicColumns {
-    AlignedVector<uint64_t> key;
-    AlignedVector<uint32_t> idx;
-    AlignedVector<uint32_t> weight;
-    AlignedVector<uint32_t> running_weight;
-    AlignedVector<uint32_t> count;
+    [[nodiscard]] uint64_t key_at(size_t i) const noexcept {
+        return std::get<0>(fields(i))[i % column_block_size];
+    }
 
-    struct Ref {
-        uint64_t& key;
-        uint32_t& idx;
-        uint32_t& weight;
-        uint32_t& running_weight;
-        uint32_t& count;
-    };
+    void set_key(size_t i, uint64_t key) noexcept { std::get<0>(fields(i))[i % column_block_size] = key; }
 
-    explicit DeterministicColumns(size_t capacity)
-        : key(capacity), idx(capacity), weight(capacity), running_weight(capacity), count(capacity) {}
+    [[nodiscard]] uint32_t idx_at(size_t i) const noexcept {
+        return std::get<1>(fields(i))[i % column_block_size];
+    }
 
     [[nodiscard]] Ref operator[](size_t i) noexcept {
-        return {key[i], idx[i], weight[i], running_weight[i], count[i]};
+        auto& block = blocks_[i / column_block_size];
+        const size_t j = i % column_block_size;
+        return std::apply([j](auto&... column) { return Ref{column[j]...}; }, block.fields);
     }
+
+private:
+    using FieldTuple = std::tuple<std::array<Fields, column_block_size>...>;
+
+    [[nodiscard]] FieldTuple& fields(size_t i) noexcept { return blocks_[i / column_block_size].fields; }
+
+    [[nodiscard]] const FieldTuple& fields(size_t i) const noexcept {
+        return blocks_[i / column_block_size].fields;
+    }
+
+    AlignedVector<Block> blocks_;
+};
+
+struct RandomCell {
+    uint64_t& key;
+    uint32_t& idx;
+    uint32_t& weight;
+};
+
+struct DeterministicCell {
+    uint64_t& key;
+    uint32_t& idx;
+    uint32_t& weight;
+    uint32_t& running_weight;
+    uint32_t& count;
 };
 
 /// pick == 0 only needs the first point in each voxel, so it can avoid the
 /// weight and count columns used by the general deterministic sampler.
-struct FirstPointColumns {
-    AlignedVector<uint64_t> key;
-    AlignedVector<uint32_t> idx;
-
-    struct Ref {
-        uint64_t& key;
-        uint32_t& idx;
-    };
-
-    explicit FirstPointColumns(size_t capacity) : key(capacity), idx(capacity) {}
-
-    [[nodiscard]] Ref operator[](size_t i) noexcept { return {key[i], idx[i]}; }
+struct FirstPointCell {
+    uint64_t& key;
+    uint32_t& idx;
 };
+
+using RandomColumns = BlockedColumns<RandomCell, cache_line_size, uint64_t, uint32_t, uint32_t>;
+using DeterministicColumns =
+    BlockedColumns<DeterministicCell, 0, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+using FirstPointColumns = BlockedColumns<FirstPointCell, 0, uint64_t, uint32_t>;
 
 /// Small, fast PRNG for per-cell weights. Cheaper than std::mt19937 and its
 /// large seeded state; only the statistical quality of the weights matters.
@@ -172,14 +197,14 @@ public:
         uint32_t* link = &buckets_[bucket_for(key)];
         while (*link) {
             const uint32_t slot = *link - 1;
-            if (columns_.key[slot] == key)
+            if (columns_.key_at(slot) == key)
                 return {columns_[slot], false};
             link = &next_[slot];
         }
 
         TORCH_INTERNAL_ASSERT_DEBUG_ONLY(size_ < next_.size());
         const auto slot = static_cast<uint32_t>(size_++);
-        columns_.key[slot] = key;
+        columns_.set_key(slot, key);
         next_[slot] = 0;
         *link = slot + 1;
         return {columns_[slot], true};
@@ -191,9 +216,9 @@ public:
         torch::Tensor result = torch::empty(
             {static_cast<int64_t>(size_)},
             torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
-        const uint32_t* src = columns_.idx.data();
-        std::transform(src, src + size_, result.mutable_data_ptr<int64_t>(),
-                       [](uint32_t idx) { return static_cast<int64_t>(idx); });
+        auto* dst = result.mutable_data_ptr<int64_t>();
+        for (size_t i = 0; i < size_; ++i)
+            dst[i] = static_cast<int64_t>(columns_.idx_at(i));
         return result;
     }
 
