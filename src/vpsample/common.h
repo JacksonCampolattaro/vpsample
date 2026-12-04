@@ -1,7 +1,5 @@
 #pragma once
 #include <torch/extension.h>
-#include <ATen/Parallel.h>
-#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -10,9 +8,6 @@
 #include <string_view>
 
 namespace vpsample {
-
-// Chunks smaller than this are not worth the per-thread hash tables.
-inline constexpr uint64_t min_points_per_thread = 1 << 14;
 
 [[nodiscard]] inline std::optional<at::Generator> resolve_generator(std::optional<at::Generator> generator) {
     if (!generator)
@@ -24,16 +19,6 @@ inline constexpr uint64_t min_points_per_thread = 1 << 14;
 [[nodiscard]] inline uint32_t draw_seed(const std::optional<at::Generator>& generator) {
     return static_cast<uint32_t>(
         at::randint(0, std::numeric_limits<int32_t>::max(), {1}, generator, at::kLong).item<int64_t>());
-}
-
-[[nodiscard]] inline int64_t thread_count(uint64_t num_points) {
-#ifdef INTRA_OP_PARALLEL
-    return std::clamp<int64_t>(static_cast<int64_t>(num_points / min_points_per_thread), 1,
-                               at::get_num_threads());
-#else
-    // Without a parallel backend, at::parallel_for silently runs serially.
-    return 1;
-#endif
 }
 
 inline void validate_inputs(const torch::Tensor& pos, double voxel_size, double hash_size,

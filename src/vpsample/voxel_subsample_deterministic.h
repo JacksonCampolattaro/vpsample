@@ -25,24 +25,9 @@ namespace grid = detail;
 
     const grid::GridGeometry geometry = grid::deterministic_geometry(point_count, voxel_size, hash_size);
     const grid::VoxelIndexer key{pos.data_ptr<float>(), geometry.grid_size, geometry.x_step, geometry.z_step};
-    const int64_t num_threads = vpsample::thread_count(point_count);
+    const uint32_t seed = pick32 == 0 ? 0 : vpsample::draw_seed(vpsample::resolve_generator(generator));
 
-    // pick > 0 selects the (pick + 1)-th point across the whole cloud, which
-    // depends on the global point order and cannot be merged chunk-wise.
-    if (pick32 != 0 || num_threads == 1) {
-        const uint32_t seed = pick32 == 0 ? 0 : vpsample::draw_seed(vpsample::resolve_generator(generator));
-        return grid::serial_sample(
-            grid::DeterministicSampler(geometry.buckets, point_count, pick32, seed), point_count, key);
-    }
-
-    // pick == 0 is order-independent across chunks: merging the per-chunk first
-    // occurrences in chunk order yields the global first point per voxel.
-    return grid::parallel_sample<grid::DeterministicSampler>(
-        point_count, num_threads,
-        [&](uint64_t chunk_size, int64_t) {
-            return grid::DeterministicSampler(grid::hash_bucket_count(chunk_size, hash_size), chunk_size, 0, 0);
-        },
-        [&] { return grid::DeterministicSampler(geometry.buckets, point_count, 0, 0); }, key);
+    return grid::sample(grid::DeterministicSampler(geometry.buckets, point_count, pick32, seed), point_count, key);
 }
 
 }  // namespace vpsample::deterministic

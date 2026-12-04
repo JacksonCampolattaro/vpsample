@@ -19,27 +19,9 @@ namespace grid = detail;
 
     const grid::GridGeometry geometry = grid::random_geometry(point_count, voxel_size, hash_size);
     const grid::VoxelIndexer key{pos.data_ptr<float>(), geometry.grid_size, geometry.x_step, geometry.z_step};
-    const int64_t num_threads = vpsample::thread_count(point_count);
+    const uint32_t seed = vpsample::draw_seed(vpsample::resolve_generator(generator));
 
-    if (num_threads == 1) {
-        return grid::serial_sample(
-            grid::RandomSampler(geometry.buckets, point_count,
-                                vpsample::draw_seed(vpsample::resolve_generator(generator))),
-            point_count, key);
-    }
-
-    const std::optional<at::Generator> gen = vpsample::resolve_generator(generator);
-    std::vector<uint32_t> seeds(static_cast<size_t>(num_threads));
-    for (auto& seed : seeds)
-        seed = vpsample::draw_seed(gen);
-
-    return grid::parallel_sample<grid::RandomSampler>(
-        point_count, num_threads,
-        [&](uint64_t chunk_size, int64_t t) {
-            return grid::RandomSampler(grid::hash_bucket_count(chunk_size, hash_size), chunk_size,
-                                       seeds[static_cast<size_t>(t)]);
-        },
-        [&] { return grid::RandomSampler(geometry.buckets, point_count, 0); }, key);
+    return grid::sample(grid::RandomSampler(geometry.buckets, point_count, seed), point_count, key);
 }
 
 }  // namespace vpsample::random

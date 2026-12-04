@@ -356,21 +356,6 @@ def test_subsampling_does_not_support_autograd():
         samples.sum().backward()
 
 
-def test_subsampling_parallel_matches_serial_for_pick_zero():
-    torch.manual_seed(0)
-    pos = torch.rand(200_000, 3)
-    previous_threads = torch.get_num_threads()
-    try:
-        torch.set_num_threads(1)
-        serial = voxel_subsample(pos, 1 / 16, pick=0)
-        torch.set_num_threads(4)
-        parallel = voxel_subsample(pos, 1 / 16, pick=0)
-    finally:
-        torch.set_num_threads(previous_threads)
-
-    assert torch.equal(serial, parallel)
-
-
 def test_subsampling_fake_tensor():
     from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.fx.experimental.symbolic_shapes import ShapeEnv

@@ -23,9 +23,7 @@ differentiable. A fake implementation is registered for `torch.compile` and
 `torch.export`; because the output length is data-dependent, enable
 `torch._dynamo.config.capture_dynamic_output_shape_ops` when compiling.
 
-On Linux the extension is built with OpenMP, and large point clouds are
-processed with `at::parallel_for`. The `pick > 0` deterministic path remains
-serial because it selects points by their global per-voxel order.
+Point clouds are processed on a single thread.
 
 ## Development
 

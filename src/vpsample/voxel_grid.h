@@ -19,26 +19,6 @@ inline constexpr uint32_t weight_increment = 1857864947;
 inline constexpr uint32_t max_weight = std::numeric_limits<uint32_t>::max();
 inline constexpr uint64_t empty_key = std::numeric_limits<uint64_t>::max();
 
-struct RandomColumns;
-struct DeterministicColumns;
-
-/// Row views used by the merge pass; the table itself stores columns.
-struct RandomCell {
-    using Columns = RandomColumns;
-    uint64_t key;
-    uint32_t idx;
-    uint32_t weight;
-};
-
-struct DeterministicCell {
-    using Columns = DeterministicColumns;
-    uint64_t key;
-    uint32_t idx;
-    uint32_t weight;
-    uint32_t running_weight;
-    uint32_t count;
-};
-
 struct RandomColumns {
     std::vector<uint64_t> key;
     std::vector<uint32_t> idx;
@@ -53,7 +33,6 @@ struct RandomColumns {
     explicit RandomColumns(size_t capacity) : key(capacity), idx(capacity), weight(capacity) {}
 
     [[nodiscard]] Ref operator[](size_t i) noexcept { return {key[i], idx[i], weight[i]}; }
-    [[nodiscard]] RandomCell cell(size_t i) const noexcept { return {key[i], idx[i], weight[i]}; }
 };
 
 struct DeterministicColumns {
@@ -77,10 +56,6 @@ struct DeterministicColumns {
     [[nodiscard]] Ref operator[](size_t i) noexcept {
         return {key[i], idx[i], weight[i], running_weight[i], count[i]};
     }
-
-    [[nodiscard]] DeterministicCell cell(size_t i) const noexcept {
-        return {key[i], idx[i], weight[i], running_weight[i], count[i]};
-    }
 };
 
 /// High 64 bits of a 64x64-bit product.
@@ -99,10 +74,8 @@ struct DeterministicColumns {
 
 /// Separate-chaining hash table with pre-allocated column storage. Buckets and
 /// chain links are 32-bit slot indices (slot + 1, so zero means empty).
-template <typename Cell>
+template <typename Columns>
 class HashTable {
-    using Columns = typename Cell::Columns;
-
 public:
     using Ref = typename Columns::Ref;
 
@@ -137,8 +110,6 @@ public:
 
     [[nodiscard]] size_t size() const noexcept { return size_; }
 
-    [[nodiscard]] Cell cell(size_t i) const noexcept { return columns_.cell(i); }
-
     [[nodiscard]] torch::Tensor indices() const {
         torch::Tensor result = torch::empty(
             {static_cast<int64_t>(size_)},
@@ -167,8 +138,8 @@ private:
     size_t size_ = 0;
 };
 
-/// Small per-thread cache that resolves most duplicate voxel keys without
-/// touching the chained table.
+/// Small cache that resolves most duplicate voxel keys without touching the
+/// chained table.
 template <size_t N>
 class FastHash {
     struct Entry {
@@ -184,7 +155,7 @@ public:
             entry.key = empty_key;
     }
 
-    void insert(HashTable<RandomCell>& table, uint64_t key, uint32_t idx) {
+    void insert(HashTable<RandomColumns>& table, uint64_t key, uint32_t idx) {
         Entry& entry = entries_[key % N];
         if (entry.key == key) {
             const uint32_t weight = entry.running_weight * weight_multiplier + weight_increment;
@@ -203,14 +174,14 @@ public:
         entry.weight = entry.running_weight = rng_();
     }
 
-    void finalize(HashTable<RandomCell>& table) {
+    void finalize(HashTable<RandomColumns>& table) {
         for (const auto& entry : entries_)
             if (entry.key != empty_key)
                 flush(table, entry);
     }
 
 private:
-    static void flush(HashTable<RandomCell>& table, const Entry& entry) {
+    static void flush(HashTable<RandomColumns>& table, const Entry& entry) {
         auto [cell, inserted] = table.find_or_insert(entry.key);
         if (inserted || entry.weight > cell.weight) {
             cell.idx = entry.idx;
@@ -224,36 +195,22 @@ private:
 
 class RandomSampler {
 public:
-    using Cell = RandomCell;
-
     RandomSampler(size_t buckets, size_t capacity, uint32_t seed)
         : table_(buckets, capacity), fast_hash_(seed) {}
 
     void insert(uint64_t key, uint32_t idx) { fast_hash_.insert(table_, key, idx); }
 
-    void merge(const RandomCell& cell) {
-        auto [target, inserted] = table_.find_or_insert(cell.key);
-        if (inserted || cell.weight > target.weight) {
-            target.idx = cell.idx;
-            target.weight = cell.weight;
-        }
-    }
-
     void finalize() { fast_hash_.finalize(table_); }
 
-    [[nodiscard]] size_t cell_count() const noexcept { return table_.size(); }
-    [[nodiscard]] RandomCell cell(size_t i) const noexcept { return table_.cell(i); }
     [[nodiscard]] torch::Tensor indices() const { return table_.indices(); }
 
 private:
-    HashTable<RandomCell> table_;
+    HashTable<RandomColumns> table_;
     FastHash<fast_hash_size> fast_hash_;
 };
 
 class DeterministicSampler {
 public:
-    using Cell = DeterministicCell;
-
     DeterministicSampler(size_t buckets, size_t capacity, uint32_t pick, uint32_t seed)
         : table_(buckets, capacity), pick_(pick), rng_(seed) {}
 
@@ -284,16 +241,12 @@ public:
         cell.running_weight = weight;
     }
 
-    void merge(const DeterministicCell& cell) { insert(cell.key, cell.idx); }
-
     void finalize() noexcept {}
 
-    [[nodiscard]] size_t cell_count() const noexcept { return table_.size(); }
-    [[nodiscard]] DeterministicCell cell(size_t i) const noexcept { return table_.cell(i); }
     [[nodiscard]] torch::Tensor indices() const { return table_.indices(); }
 
 private:
-    HashTable<DeterministicCell> table_;
+    HashTable<DeterministicColumns> table_;
     uint32_t pick_;
     std::mt19937 rng_;
 };
@@ -327,7 +280,6 @@ struct GridGeometry {
     return {
         .grid_size = grid_size_from(voxel_size),
         .buckets = buckets,
-        // Keys must be identical across threads, so both step sizes use the global table size.
         .x_step = grid_step(uint64_t{1} << 42, buckets, 0.292135, fast_hash_size, 1913),
         .z_step = grid_step(uint64_t{1} << 21, buckets, 0.559518, fast_hash_size, 1187),
     };
@@ -361,65 +313,18 @@ private:
 };
 
 template <typename S>
-concept Sampler = requires(S sampler, const S const_sampler, uint64_t key, uint32_t idx,
-                           const typename S::Cell& cell, size_t i) {
+concept Sampler = requires(S sampler, uint64_t key, uint32_t idx) {
     sampler.insert(key, idx);
-    sampler.merge(cell);
     sampler.finalize();
     { sampler.indices() } -> std::same_as<torch::Tensor>;
-    { const_sampler.cell_count() } -> std::same_as<size_t>;
-    { const_sampler.cell(i) } -> std::same_as<typename S::Cell>;
 };
-
-struct PointRange {
-    uint64_t first;
-    uint64_t last;
-};
-
-[[nodiscard]] inline PointRange chunk_range(uint64_t point_count, int64_t chunk, int64_t chunk_count) noexcept {
-    const auto index = static_cast<uint64_t>(chunk);
-    const auto count = static_cast<uint64_t>(chunk_count);
-    return {point_count * index / count, point_count * (index + 1) / count};
-}
 
 template <Sampler S, typename Key>
-[[nodiscard]] torch::Tensor serial_sample(S sampler, uint64_t point_count, const Key& key) {
+[[nodiscard]] torch::Tensor sample(S sampler, uint64_t point_count, const Key& key) {
     for (uint64_t i = 0; i < point_count; ++i)
         sampler.insert(key(i), static_cast<uint32_t>(i));
     sampler.finalize();
     return sampler.indices();
-}
-
-/// Samples independent point ranges in parallel, then merges their cells in
-/// chunk order to reproduce the serial insertion order.
-template <Sampler S, typename MakeChunk, typename MakeMerged, typename Key>
-[[nodiscard]] torch::Tensor parallel_sample(uint64_t point_count, int64_t num_threads, MakeChunk make_chunk,
-                                            MakeMerged make_merged, const Key& key) {
-    std::vector<S> chunks;
-    chunks.reserve(static_cast<size_t>(num_threads));
-    for (int64_t t = 0; t < num_threads; ++t) {
-        const auto [first, last] = chunk_range(point_count, t, num_threads);
-        chunks.emplace_back(make_chunk(last - first, t));
-    }
-
-    at::parallel_for(0, num_threads, 1, [&](int64_t begin, int64_t end) {
-        for (int64_t t = begin; t < end; ++t) {
-            const auto [first, last] = chunk_range(point_count, t, num_threads);
-            auto& chunk = chunks[static_cast<size_t>(t)];
-            for (uint64_t i = first; i < last; ++i)
-                chunk.insert(key(i), static_cast<uint32_t>(i));
-            chunk.finalize();
-        }
-    });
-
-    S merged = make_merged();
-    for (auto& chunk : chunks) {
-        const size_t count = chunk.cell_count();
-        for (size_t i = 0; i < count; ++i)
-            merged.merge(chunk.cell(i));
-    }
-    merged.finalize();
-    return merged.indices();
 }
 
 }  // namespace vpsample::detail
