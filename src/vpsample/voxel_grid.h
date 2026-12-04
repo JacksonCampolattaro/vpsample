@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <limits>
 #include <random>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -20,20 +19,68 @@ inline constexpr uint32_t weight_increment = 1857864947;
 inline constexpr uint32_t max_weight = std::numeric_limits<uint32_t>::max();
 inline constexpr uint64_t empty_key = std::numeric_limits<uint64_t>::max();
 
+struct RandomColumns;
+struct DeterministicColumns;
+
+/// Row views used by the merge pass; the table itself stores columns.
 struct RandomCell {
-    uint64_t key = empty_key;
-    uint32_t idx = 0;
-    uint32_t weight = 0;
-    RandomCell* next = nullptr;
+    using Columns = RandomColumns;
+    uint64_t key;
+    uint32_t idx;
+    uint32_t weight;
 };
 
 struct DeterministicCell {
-    uint64_t key = empty_key;
-    uint32_t idx = 0;
-    uint32_t weight = 0;
-    uint32_t running_weight = 0;
-    uint32_t count = 0;
-    DeterministicCell* next = nullptr;
+    using Columns = DeterministicColumns;
+    uint64_t key;
+    uint32_t idx;
+    uint32_t weight;
+    uint32_t running_weight;
+    uint32_t count;
+};
+
+struct RandomColumns {
+    std::vector<uint64_t> key;
+    std::vector<uint32_t> idx;
+    std::vector<uint32_t> weight;
+
+    struct Ref {
+        uint64_t& key;
+        uint32_t& idx;
+        uint32_t& weight;
+    };
+
+    explicit RandomColumns(size_t capacity) : key(capacity), idx(capacity), weight(capacity) {}
+
+    [[nodiscard]] Ref operator[](size_t i) noexcept { return {key[i], idx[i], weight[i]}; }
+    [[nodiscard]] RandomCell cell(size_t i) const noexcept { return {key[i], idx[i], weight[i]}; }
+};
+
+struct DeterministicColumns {
+    std::vector<uint64_t> key;
+    std::vector<uint32_t> idx;
+    std::vector<uint32_t> weight;
+    std::vector<uint32_t> running_weight;
+    std::vector<uint32_t> count;
+
+    struct Ref {
+        uint64_t& key;
+        uint32_t& idx;
+        uint32_t& weight;
+        uint32_t& running_weight;
+        uint32_t& count;
+    };
+
+    explicit DeterministicColumns(size_t capacity)
+        : key(capacity), idx(capacity), weight(capacity), running_weight(capacity), count(capacity) {}
+
+    [[nodiscard]] Ref operator[](size_t i) noexcept {
+        return {key[i], idx[i], weight[i], running_weight[i], count[i]};
+    }
+
+    [[nodiscard]] DeterministicCell cell(size_t i) const noexcept {
+        return {key[i], idx[i], weight[i], running_weight[i], count[i]};
+    }
 };
 
 /// High 64 bits of a 64x64-bit product.
@@ -50,13 +97,18 @@ struct DeterministicCell {
 #endif
 }
 
-/// Separate-chaining hash table with pre-allocated cell storage. The bucket
-/// array stores non-owning links into `storage_`, so copies are disabled.
+/// Separate-chaining hash table with pre-allocated column storage. Buckets and
+/// chain links are 32-bit slot indices (slot + 1, so zero means empty).
 template <typename Cell>
 class HashTable {
+    using Columns = typename Cell::Columns;
+
 public:
+    using Ref = typename Columns::Ref;
+
     HashTable(size_t bucket_count, size_t capacity)
-        : buckets_(bucket_count, nullptr), storage_(capacity), multiplier_(compute_multiplier(bucket_count)) {
+        : buckets_(bucket_count, 0), next_(capacity), columns_(capacity),
+          multiplier_(compute_multiplier(bucket_count)) {
         TORCH_CHECK(bucket_count > 0, "voxel subsample hash table must not be empty");
     }
 
@@ -66,30 +118,34 @@ public:
     HashTable& operator=(HashTable&&) noexcept = default;
 
     /// Returns the cell for `key`, creating it if absent.
-    [[nodiscard]] std::pair<Cell&, bool> find_or_insert(uint64_t key) {
-        Cell** link = &buckets_[bucket_for(key)];
-        while (*link && (*link)->key != key)
-            link = &(*link)->next;
-        if (*link)
-            return {**link, false};
+    [[nodiscard]] std::pair<Ref, bool> find_or_insert(uint64_t key) {
+        uint32_t* link = &buckets_[bucket_for(key)];
+        while (*link) {
+            const uint32_t slot = *link - 1;
+            if (columns_.key[slot] == key)
+                return {columns_[slot], false};
+            link = &next_[slot];
+        }
 
-        TORCH_CHECK(size_ < storage_.size(), "voxel subsample storage exhausted");
-        Cell& cell = storage_[size_++];
-        cell.key = key;
-        cell.next = nullptr;
-        *link = &cell;
-        return {cell, true};
+        TORCH_CHECK(size_ < next_.size(), "voxel subsample storage exhausted");
+        const auto slot = static_cast<uint32_t>(size_++);
+        columns_.key[slot] = key;
+        next_[slot] = 0;
+        *link = slot + 1;
+        return {columns_[slot], true};
     }
 
-    [[nodiscard]] std::span<const Cell> cells() const noexcept {
-        return {storage_.data(), size_};
-    }
+    [[nodiscard]] size_t size() const noexcept { return size_; }
+
+    [[nodiscard]] Cell cell(size_t i) const noexcept { return columns_.cell(i); }
 
     [[nodiscard]] torch::Tensor indices() const {
         torch::Tensor result = torch::empty(
             {static_cast<int64_t>(size_)},
             torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
-        std::ranges::transform(cells(), result.mutable_data_ptr<int64_t>(), &Cell::idx);
+        const uint32_t* src = columns_.idx.data();
+        std::transform(src, src + size_, result.mutable_data_ptr<int64_t>(),
+                       [](uint32_t idx) { return static_cast<int64_t>(idx); });
         return result;
     }
 
@@ -104,8 +160,9 @@ private:
         return bucket_count > 1 ? std::numeric_limits<uint64_t>::max() / bucket_count + 1 : 0;
     }
 
-    std::vector<Cell*> buckets_;
-    std::vector<Cell> storage_;
+    std::vector<uint32_t> buckets_;
+    std::vector<uint32_t> next_;
+    Columns columns_;
     uint64_t multiplier_;
     size_t size_ = 0;
 };
@@ -184,7 +241,8 @@ public:
 
     void finalize() { fast_hash_.finalize(table_); }
 
-    [[nodiscard]] std::span<const RandomCell> cells() const noexcept { return table_.cells(); }
+    [[nodiscard]] size_t cell_count() const noexcept { return table_.size(); }
+    [[nodiscard]] RandomCell cell(size_t i) const noexcept { return table_.cell(i); }
     [[nodiscard]] torch::Tensor indices() const { return table_.indices(); }
 
 private:
@@ -230,7 +288,8 @@ public:
 
     void finalize() noexcept {}
 
-    [[nodiscard]] std::span<const DeterministicCell> cells() const noexcept { return table_.cells(); }
+    [[nodiscard]] size_t cell_count() const noexcept { return table_.size(); }
+    [[nodiscard]] DeterministicCell cell(size_t i) const noexcept { return table_.cell(i); }
     [[nodiscard]] torch::Tensor indices() const { return table_.indices(); }
 
 private:
@@ -303,12 +362,13 @@ private:
 
 template <typename S>
 concept Sampler = requires(S sampler, const S const_sampler, uint64_t key, uint32_t idx,
-                           const typename S::Cell& cell) {
+                           const typename S::Cell& cell, size_t i) {
     sampler.insert(key, idx);
     sampler.merge(cell);
     sampler.finalize();
     { sampler.indices() } -> std::same_as<torch::Tensor>;
-    const_sampler.cells();
+    { const_sampler.cell_count() } -> std::same_as<size_t>;
+    { const_sampler.cell(i) } -> std::same_as<typename S::Cell>;
 };
 
 struct PointRange {
@@ -353,9 +413,11 @@ template <Sampler S, typename MakeChunk, typename MakeMerged, typename Key>
     });
 
     S merged = make_merged();
-    for (auto& chunk : chunks)
-        for (const auto& cell : chunk.cells())
-            merged.merge(cell);
+    for (auto& chunk : chunks) {
+        const size_t count = chunk.cell_count();
+        for (size_t i = 0; i < count; ++i)
+            merged.merge(chunk.cell(i));
+    }
     merged.finalize();
     return merged.indices();
 }
