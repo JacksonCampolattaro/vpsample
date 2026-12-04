@@ -10,38 +10,51 @@
 #include <limits>
 #include <new>
 #include <utility>
-#include <vector>
 
 namespace vpsample::detail {
 
 inline constexpr size_t cache_line_size = 64;
 
-/// Allocates column storage aligned to a cache line so long sequential writes
-/// never split a cache line at the start of the array.
+/// Cache-line aligned array. Storage is intentionally left uninitialized: every
+/// element is written before it is read, so zero-filling large columns only
+/// costs memory bandwidth.
 template <typename T>
-struct AlignedAllocator {
-    using value_type = T;
+class AlignedArray {
+public:
+    explicit AlignedArray(size_t size)
+        : data_(static_cast<T*>(::operator new(size * sizeof(T), std::align_val_t{cache_line_size}))),
+          size_(size) {}
 
-    AlignedAllocator() noexcept = default;
-    template <typename U>
-    AlignedAllocator(const AlignedAllocator<U>&) noexcept {}
+    ~AlignedArray() { ::operator delete(data_, std::align_val_t{cache_line_size}); }
 
-    [[nodiscard]] T* allocate(std::size_t n) {
-        return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{cache_line_size}));
+    AlignedArray(const AlignedArray&) = delete;
+    AlignedArray& operator=(const AlignedArray&) = delete;
+
+    AlignedArray(AlignedArray&& other) noexcept
+        : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)) {}
+
+    AlignedArray& operator=(AlignedArray&& other) noexcept {
+        if (this != &other) {
+            ::operator delete(data_, std::align_val_t{cache_line_size});
+            data_ = std::exchange(other.data_, nullptr);
+            size_ = std::exchange(other.size_, 0);
+        }
+        return *this;
     }
 
-    void deallocate(T* p, std::size_t) noexcept {
-        ::operator delete(p, std::align_val_t{cache_line_size});
-    }
+    [[nodiscard]] T& operator[](size_t i) noexcept { return data_[i]; }
+    [[nodiscard]] const T& operator[](size_t i) const noexcept { return data_[i]; }
+    [[nodiscard]] T* data() noexcept { return data_; }
+    [[nodiscard]] const T* data() const noexcept { return data_; }
+    [[nodiscard]] size_t size() const noexcept { return size_; }
 
-    template <typename U>
-    struct rebind {
-        using other = AlignedAllocator<U>;
-    };
+private:
+    T* data_;
+    size_t size_;
 };
 
 template <typename T>
-using AlignedVector = std::vector<T, AlignedAllocator<T>>;
+using AlignedVector = AlignedArray<T>;
 
 inline constexpr size_t fast_hash_size = 2048;
 inline constexpr uint32_t weight_multiplier = 31;
@@ -88,6 +101,22 @@ struct DeterministicColumns {
     }
 };
 
+/// pick == 0 only needs the first point in each voxel, so it can avoid the
+/// weight and count columns used by the general deterministic sampler.
+struct FirstPointColumns {
+    AlignedVector<uint64_t> key;
+    AlignedVector<uint32_t> idx;
+
+    struct Ref {
+        uint64_t& key;
+        uint32_t& idx;
+    };
+
+    explicit FirstPointColumns(size_t capacity) : key(capacity), idx(capacity) {}
+
+    [[nodiscard]] Ref operator[](size_t i) noexcept { return {key[i], idx[i]}; }
+};
+
 /// Small, fast PRNG for per-cell weights. Cheaper than std::mt19937 and its
 /// large seeded state; only the statistical quality of the weights matters.
 class SplitMix64 {
@@ -127,9 +156,10 @@ public:
     using Ref = typename Columns::Ref;
 
     HashTable(size_t bucket_count, size_t capacity)
-        : buckets_(bucket_count, 0), next_(capacity), columns_(capacity),
+        : buckets_(bucket_count), next_(capacity), columns_(capacity),
           multiplier_(compute_multiplier(bucket_count)), bucket_count_(bucket_count) {
         TORCH_CHECK(bucket_count > 0, "voxel subsample hash table must not be empty");
+        std::fill_n(buckets_.data(), bucket_count, 0);
     }
 
     HashTable(const HashTable&) = delete;
@@ -257,6 +287,24 @@ private:
     FastHash<fast_hash_size> fast_hash_;
 };
 
+class FirstPointSampler {
+public:
+    FirstPointSampler(size_t buckets, size_t capacity) : table_(buckets, capacity) {}
+
+    void insert(uint64_t key, uint32_t idx) {
+        auto [cell, inserted] = table_.find_or_insert(key);
+        if (inserted)
+            cell.idx = idx;
+    }
+
+    void finalize() noexcept {}
+
+    [[nodiscard]] torch::Tensor indices() const { return table_.indices(); }
+
+private:
+    HashTable<FirstPointColumns> table_;
+};
+
 class DeterministicSampler {
 public:
     DeterministicSampler(size_t buckets, size_t capacity, uint32_t pick, uint32_t seed)
@@ -267,11 +315,7 @@ public:
         if (inserted) {
             cell.count = 0;
             cell.idx = idx;
-            // pick == 0 is fully deterministic and must not consume the RNG.
-            if (pick_ == 0)
-                cell.weight = cell.running_weight = max_weight;
-            else
-                cell.weight = cell.running_weight = rng_();
+            cell.weight = cell.running_weight = rng_();
             return;
         }
 

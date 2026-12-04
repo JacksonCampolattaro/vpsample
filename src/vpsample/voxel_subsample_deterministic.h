@@ -25,9 +25,15 @@ namespace grid = detail;
 
     const grid::GridGeometry geometry = grid::deterministic_geometry(point_count, voxel_size, hash_size);
     const grid::VoxelIndexer key{pos.data_ptr<float>(), geometry.grid_size, geometry.x_step, geometry.z_step};
-    const uint32_t seed = pick32 == 0 ? 0 : vpsample::draw_seed(vpsample::resolve_generator(generator));
 
-    return grid::sample(grid::DeterministicSampler(geometry.buckets, point_count, pick32, seed), point_count, key);
+    if (pick32 == 0)
+        return grid::sample(grid::FirstPointSampler(geometry.buckets, point_count), point_count, key);
+
+    // pick > 0 selects the (pick + 1)-th point, which depends on the global
+    // point order and needs the full deterministic sampler.
+    const uint32_t seed = vpsample::draw_seed(vpsample::resolve_generator(generator));
+    return grid::sample(
+        grid::DeterministicSampler(geometry.buckets, point_count, pick32, seed), point_count, key);
 }
 
 }  // namespace vpsample::deterministic
